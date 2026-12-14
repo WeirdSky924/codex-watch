@@ -162,6 +162,7 @@ def run_monitor(
     initial_verification_baseline: int = 0,
     initial_rotation_pending: bool = False,
     initial_goal_state: str | None = None,
+    preserve_pause: bool = False,
     pending_rotation: Callable[[str], int | None] | None = None,
     save_verification_state: Callable[[bool, int], None] | None = None,
     recovery_deferred: Callable[[], bool] | None = None,
@@ -188,7 +189,7 @@ def run_monitor(
         try:
             handle_goal_prompt(
                 tmux_target,
-                action="resume",
+                action="leave_paused" if preserve_pause and latest_goal_state != "usage_limited" else "resume",
                 prompt="",
                 timeout_seconds=0,
                 send_fallback_prompt=False,
@@ -725,7 +726,7 @@ def run_monitor(
             if telemetry is not None and telemetry.turn_active:
                 rolling_output = ""
                 continue
-            emit("[codex-goal-watchdog] resuming paused goal")
+            emit("[codex-goal-watchdog] handling Goal prompt")
             run_resume_goal(target)
             last_goal_resume_at = observed_at
             rolling_output = ""
@@ -877,6 +878,7 @@ def monitor_stdin(target: str, config: RecoveryConfig) -> None:
         initial_verification_baseline=initial_verification_baseline,
         initial_rotation_pending=initial_rotation_pending,
         initial_goal_state=recovery_goal_state_on_screen(target),
+        preserve_pause=True,
         pending_rotation=lambda target: (
             _pending_thread_rotation_marker(target, thread_id=config.thread_id)
         ),

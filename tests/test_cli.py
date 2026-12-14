@@ -5,11 +5,12 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
-from unittest.mock import call, patch
+from unittest.mock import ANY, DEFAULT, call, patch
 
 from codex_goal_watchdog import __version__
 from codex_goal_watchdog.__main__ import (
     _attach_tmux_session,
+    _wait_for_guardian_codex,
     guardian_main,
     main,
     start_main,
@@ -19,6 +20,73 @@ from codex_goal_watchdog.tmux_control import RecoveryInProgress
 
 
 class ConsoleEntrypointTests(unittest.TestCase):
+    def setUp(self):
+        running = patch("codex_goal_watchdog.__main__.pane_codex_running", return_value=True)
+        running.start()
+        self.addCleanup(running.stop)
+
+    @patch("codex_goal_watchdog.__main__._stop_session")
+    def test_stop_dispatch(self, stop):
+        main(["start", "stop", "--session", "alpha"])
+        stop.assert_called_once_with("alpha")
+        with patch.object(sys, "argv", ["codex-watch", "stop"]):
+            start_main()
+        stop.assert_called_with("codex-goal")
+
+    def test_stop_bound_session(self):
+        binding = SessionBinding("alpha", "550e8400-e29b-41d4-a716-446655440000", Path.cwd())
+        with patch.multiple("codex_goal_watchdog.__main__", load_session_binding=DEFAULT,
+                            tmux_session_exists=DEFAULT, tmux_get_thread_id=DEFAULT,
+                            CodexAppServerClient=DEFAULT, _guardian_unit_installed=DEFAULT,
+                            _run_command=DEFAULT) as mocks:
+            mocks["load_session_binding"].return_value = binding
+            mocks["tmux_session_exists"].side_effect = [True, True, False]
+            mocks["tmux_get_thread_id"].return_value = binding.thread_id
+            client = mocks["CodexAppServerClient"].return_value.__enter__.return_value
+            client.get_goal.return_value = dict(status="active", objective="task", tokenBudget=42)
+            client.set_goal.return_value = dict(status="paused")
+            main(["stop", "--session", "alpha"])
+            mocks["_run_command"].assert_has_calls([
+                call(["systemctl", "--user", "disable", "--now", "codex-watch-guardian@alpha.service"]),
+                call(["tmux", "kill-session", "-t", "=alpha"]),
+            ])
+            client.set_goal.assert_called_once_with(thread_id=binding.thread_id,
+                objective="task", token_budget=42, status="paused", origin="user")
+
+    def test_wait_for_guardian_recovery_handles_missing_session_and_codex(self):
+        session_states = iter([False, True, True])
+        codex_states = iter([False, True])
+        sleeps = []
+
+        _wait_for_guardian_codex(
+            "codex-goal",
+            timeout_seconds=10,
+            session_exists=lambda _session: next(session_states),
+            codex_running=lambda _session: next(codex_states),
+            sleeper=sleeps.append,
+        )
+
+        self.assertEqual([1, 1], sleeps)
+
+    def test_wait_for_guardian_recovery_reports_timeout_without_interrupting_it(self):
+        current_time = [0.0]
+
+        def sleeper(seconds):
+            current_time[0] += seconds
+
+        with self.assertRaises(SystemExit) as raised:
+            _wait_for_guardian_codex(
+                "codex-goal",
+                timeout_seconds=2,
+                session_exists=lambda _session: False,
+                codex_running=lambda _session: False,
+                sleeper=sleeper,
+                now=lambda: current_time[0],
+            )
+
+        self.assertIn("timed out waiting", str(raised.exception))
+        self.assertIn("Recovery was not interrupted", str(raised.exception))
+
     def test_attach_waits_for_guardian_to_restore_missing_session(self):
         session_states = iter([False, False, True])
         attach_error = subprocess.CalledProcessError(1, ["tmux", "attach"])
@@ -142,7 +210,7 @@ class ConsoleEntrypointTests(unittest.TestCase):
     )
     @patch("codex_goal_watchdog.__main__.tmux_session_exists", return_value=True)
     @patch("codex_goal_watchdog.__main__.pane_codex_running", return_value=True)
-    def test_manual_attach_resumes_visible_paused_goal(
+    def test_manual_attach_preserves_paused_goal(
         self,
         _pane_codex_running_mock,
         _session_exists_mock,
@@ -156,7 +224,7 @@ class ConsoleEntrypointTests(unittest.TestCase):
         self.assertEqual(0, result)
         handle_goal_prompt_mock.assert_called_once_with(
             "existing-session",
-            action="resume",
+            action="leave_paused",
             prompt="",
             timeout_seconds=0,
             send_fallback_prompt=False,
@@ -254,6 +322,58 @@ class ConsoleEntrypointTests(unittest.TestCase):
                 for call in run_mock.call_args_list
             )
         )
+
+    def test_interactive_start_waits_for_guardian_before_attaching(self):
+        thread_id = "550e8400-e29b-41d4-a716-446655440000"
+        events = []
+        output = StringIO()
+
+        with (
+            patch.multiple(
+                "codex_goal_watchdog.__main__",
+                tmux_session_exists=DEFAULT,
+                load_session_binding=DEFAULT,
+                pane_codex_running=DEFAULT,
+                pane_shell_ready=DEFAULT,
+                execute_steps=DEFAULT,
+                save_session_binding=DEFAULT,
+                handle_goal_prompt=DEFAULT,
+                _guardian_unit_installed=DEFAULT,
+                _wait_for_guardian_codex=DEFAULT,
+                _attach_tmux_session=DEFAULT,
+            ) as mocks,
+            patch("codex_goal_watchdog.__main__.tmux_get_thread_id", return_value=thread_id),
+            patch(
+                "codex_goal_watchdog.__main__.subprocess.run",
+                return_value=subprocess.CompletedProcess([], 0, "0\n", ""),
+            ),
+            redirect_stdout(output),
+        ):
+            mocks["tmux_session_exists"].return_value = True
+            mocks["pane_codex_running"].return_value = False
+            mocks["pane_shell_ready"].return_value = True
+            mocks["_guardian_unit_installed"].return_value = False
+            mocks["load_session_binding"].return_value = SessionBinding(
+                session="project-a", thread_id=thread_id, cwd=Path.cwd().resolve()
+            )
+            mocks["execute_steps"].side_effect = RecoveryInProgress(
+                "recovery already in progress for tmux session project-a"
+            )
+            mocks["_wait_for_guardian_codex"].side_effect = (
+                lambda session, **_kwargs: events.append(("wait", session))
+            )
+            mocks["_attach_tmux_session"].side_effect = lambda session: events.append(
+                ("attach", session)
+            )
+            result = main(["start", "--session", "project-a"])
+
+        self.assertEqual(0, result)
+        self.assertEqual([("wait", "project-a"), ("attach", "project-a")], events)
+        self.assertGreaterEqual(
+            mocks["_wait_for_guardian_codex"].call_args.kwargs["timeout_seconds"],
+            30 * 60,
+        )
+        self.assertIn("Waiting for Guardian to restore Codex", output.getvalue())
 
     @patch("codex_goal_watchdog.__main__._guardian_unit_installed", return_value=False)
     @patch("codex_goal_watchdog.__main__.save_session_binding")
@@ -357,6 +477,7 @@ class ConsoleEntrypointTests(unittest.TestCase):
                     "codex-watch-guardian@project-a.service",
                 ],
                 check=True,
+                env=ANY,
             ),
             run_mock.call_args_list,
         )

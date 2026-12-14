@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -12,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
+from .app_server import CodexAppServerClient
 from .bindings import load_session_binding, save_session_binding
 from .launcher import (
     build_codex_command,
@@ -29,6 +31,7 @@ from .guardian import run_guardian
 from .paths import default_log_path
 from .recovery import (
     DEFAULT_RESUME_PROMPT,
+    PROTOCOL_INCOMPATIBILITY_RETRY_SECONDS,
     RecoveryConfig,
     build_shell_restart_steps,
     build_startup_update_steps,
@@ -90,6 +93,76 @@ def _guardian_enable_command(session: str) -> list[str]:
     ]
 
 
+def _guardian_disable_command(session: str) -> list[str]:
+    return [
+        "systemctl",
+        "--user",
+        "disable",
+        "--now",
+        f"codex-watch-guardian@{session}.service",
+    ]
+
+
+def _systemd_user_environment() -> dict[str, str]:
+    environment = os.environ.copy()
+    runtime_dir = Path(
+        environment.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    )
+    bus_path = runtime_dir / "bus"
+    if runtime_dir.is_dir():
+        environment.setdefault("XDG_RUNTIME_DIR", str(runtime_dir))
+    if bus_path.exists():
+        environment.setdefault(
+            "DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus_path}"
+        )
+    return environment
+
+
+def _run_command(command: list[str]) -> None:
+    options = {"env": _systemd_user_environment()} if command[:2] == [
+        "systemctl",
+        "--user",
+    ] else {}
+    subprocess.run(command, check=True, **options)
+
+
+def _stop_session(session: str) -> None:
+    """Stop one watched session while preserving its durable thread binding."""
+    binding = load_session_binding(session)
+    target = "=" + session
+    if not binding or not session or any(c in session for c in ":.*?[]/"):
+        raise SystemExit(f"No valid watchdog binding for {session!r}")
+    if tmux_session_exists(target) and tmux_get_thread_id(session) != binding.thread_id:
+        raise SystemExit(f"Refusing to stop mismatched tmux session {session!r}")
+    if _guardian_unit_installed():
+        _run_command(_guardian_disable_command(session))
+
+    if tmux_session_exists(target):
+        _run_command(["tmux", "kill-session", "-t", target])
+
+    if not tmux_session_exists(target):
+        with CodexAppServerClient() as app_server:
+            goal = app_server.get_goal(binding.thread_id)
+            if goal is not None and goal.get("status") == "active":
+                updated = app_server.set_goal(
+                    thread_id=binding.thread_id,
+                    objective=goal["objective"],
+                    status="paused",
+                    token_budget=goal.get("tokenBudget"),
+                    origin="user",
+                )
+                if updated.get("status") != "paused":
+                    raise SystemExit("Could not verify Goal pause")
+    else:
+        raise SystemExit(f"Session {session!r} is still running")
+
+    print(
+        f"[codex-goal-watchdog] stopped session {session!r}; "
+        "its thread binding is preserved. Run codex-watch to restart it.",
+        flush=True,
+    )
+
+
 def _attach_tmux_session(
     session: str,
     *,
@@ -131,8 +204,50 @@ def _attach_tmux_session(
             )
 
 
+def _wait_for_guardian_codex(
+    session: str,
+    *,
+    timeout_seconds: float,
+    session_exists=None,
+    codex_running=None,
+    sleeper=time.sleep,
+    now=time.monotonic,
+) -> None:
+    if session_exists is None:
+        session_exists = tmux_session_exists
+    if codex_running is None:
+        codex_running = pane_codex_running
+
+    deadline = now() + max(0, timeout_seconds)
+    while True:
+        if session_exists(session) and codex_running(session):
+            return
+        remaining = deadline - now()
+        if remaining <= 0:
+            break
+        sleeper(min(1, remaining))
+
+    raise SystemExit(
+        "[codex-goal-watchdog] timed out waiting for the active Guardian "
+        f"recovery to restore Codex in tmux session {session!r} "
+        f"after {max(0, timeout_seconds):g}s. Recovery was not interrupted; "
+        "check codex-watch-guardian status and logs, then retry."
+    )
+
+
+def _active_recovery_wait_seconds(args: argparse.Namespace) -> int:
+    return max(
+        args.cooldown_seconds + 90,
+        args.compact_wait_seconds + 90,
+        PROTOCOL_INCOMPATIBILITY_RETRY_SECONDS + 90,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     effective_argv = list(sys.argv[1:] if argv is None else argv)
+    # The shell wrapper prepends start even for subcommands.
+    if effective_argv[:2] == ["start", "stop"]:
+        effective_argv.pop(0)
     parser = argparse.ArgumentParser(
         prog="codex-goal-watchdog",
         description="Run Codex CLI in tmux and auto-recover selected upstream stalls.",
@@ -247,7 +362,15 @@ def main(argv: list[str] | None = None) -> int:
     guardian.add_argument("--session", default="codex-goal")
     guardian.add_argument("--poll-seconds", type=float, default=5)
 
+    stop = subparsers.add_parser(
+        "stop", help="stop one watched Codex session and its Guardian"
+    )
+    stop.add_argument("--session", default="codex-goal")
+
     args = parser.parse_args(effective_argv)
+    if args.command == "stop":
+        _stop_session(args.session)
+        return 0
     if args.command == "guardian":
         run_guardian(args.session, poll_seconds=args.poll_seconds)
         return 0
@@ -359,7 +482,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.dry_run:
             print(shlex.join(command))
             return
-        subprocess.run(command, check=True)
+        _run_command(command)
 
     def recover_startup_update() -> bool:
         expected_version = capture_update_prompt_version(args.session)
@@ -528,9 +651,7 @@ def main(argv: list[str] | None = None) -> int:
                 build_shell_restart_steps(
                     recovery_config,
                     recovery_attempt=next_recovery_attempt,
-                    # The shared goal handler resumes ordinary paused Goals while
-                    # retaining its blocked/stalled safeguards.
-                    resume_goal=True,
+                    resume_goal=False,
                 ),
                 dry_run=args.dry_run,
             )
@@ -542,6 +663,17 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
             if not args.no_attach:
+                timeout_seconds = _active_recovery_wait_seconds(args)
+                print(
+                    "[codex-goal-watchdog] Waiting for Guardian to restore "
+                    f"Codex before attaching (up to {timeout_seconds}s; "
+                    "Ctrl-C to stop waiting).",
+                    flush=True,
+                )
+                _wait_for_guardian_codex(
+                    args.session,
+                    timeout_seconds=timeout_seconds,
+                )
                 _attach_tmux_session(args.session)
             return 0
     pipe_command = monitor_pipe_command(
@@ -577,7 +709,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 handle_goal_prompt(
                     args.session,
-                    action="resume",
+                    action="leave_paused",
                     prompt="",
                     timeout_seconds=0,
                     send_fallback_prompt=False,
@@ -599,7 +731,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def start_main() -> int:
-    return main(["start", *sys.argv[1:]])
+    arguments = sys.argv[1:]
+    if arguments and arguments[0] in {"start", "stop"}:
+        return main(arguments)
+    return main(["start", *arguments])
 
 
 def guardian_main() -> int:
